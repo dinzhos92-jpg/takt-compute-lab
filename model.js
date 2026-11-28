@@ -23,14 +23,23 @@ const TaktModel = (() => {
       }
     }
     changes.sort((a,b)=>a[0]-b[0]||a[1]-b[1]);
-    let count=0,peak=0;for(const [,d] of changes){count+=d;peak=Math.max(peak,count);}
+    let count=0,peak=0,peakAt=0;
+    const trace=[{ms:0,queue:0}];
+    for(let i=0;i<changes.length;) {
+      const ms=changes[i][0];let change=0;
+      while(i<changes.length && changes[i][0]===ms) change+=changes[i++][1];
+      count+=change;
+      if(count>peak){peak=count;peakAt=ms;}
+      if(ms<=60000 && change!==0) trace.push({ms,queue:count});
+    }
+    if(trace[trace.length-1].ms<60000) trace.push({ms:60000,queue:trace[trace.length-1].queue});
     const ordered=jobs.map(j=>j.end-j.arrival).sort((a,b)=>a-b);
     const series=Array.from({length:61},(_,second)=>{
-      const time=second*1000;let queue=0,busy=0,done=0;
-      for(const job of jobs){if(job.arrival>time)break;if(job.start>time)queue++;else if(job.end>time)busy++;else done++;}
-      return {second,queue,busy,done};
+      const time=second*1000;let queue=0,busy=0,done=0,mask=0;
+      for(const job of jobs){if(job.arrival>time)break;if(job.start>time)queue++;else if(job.end>time){busy++;mask|=1<<job.lane;}else done++;}
+      return {second,queue,busy,done,mask};
     });
-    return {jobs:jobs.length,p95:ordered[Math.ceil(.95*ordered.length)-1],peak,util:occupied/(60000*nodes)*100,series};
+    return {jobs:jobs.length,p95:ordered[Math.ceil(.95*ordered.length)-1],peak,peakAt,trace,util:occupied/(60000*nodes)*100,series};
   }
   return {simulate,names};
 })();

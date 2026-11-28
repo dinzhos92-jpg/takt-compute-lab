@@ -1,81 +1,223 @@
 (() => {
-  const $=s=>document.querySelector(s),all=s=>[...document.querySelectorAll(s)];
-  const nodeInput=$('#nodes'),rateInput=$('#rate'),timeInput=$('#time'),graph=$('#graph');
-  const fmt=new Intl.NumberFormat('uk-UA',{maximumFractionDigits:2});
-  const sec=ms=>fmt.format(ms/1000)+' с';
-  const profileNotes={steady:'Щосекунди надходить однакова кількість запитів.',burst:'Від 20-ї до 35-ї секунди потік зростає утричі.',waves:'Кожні 20 секунд потік зростає утричі на 5 секунд.'};
-  const qs=new URLSearchParams(location.search);
-  let profile=Object.hasOwn(profileNotes,qs.get('profile'))?qs.get('profile'):'burst';
-  const bounded=(value,min,max,backup)=>{const n=Number(value);return value!==null&&Number.isInteger(n)&&n>=min&&n<=max?n:backup;};
-  nodeInput.value=String(bounded(qs.get('nodes'),1,8,2));rateInput.value=String(bounded(qs.get('rate'),1,12,2));
-  timeInput.value=String(bounded(qs.get('t'),0,60,30));
-  let result,baseline=null,timer=0,graphBounds;
-  function settings(){return {nodes:Number(nodeInput.value),rate:Number(rateInput.value),profile};}
-  function stop(){if(timer)clearInterval(timer);timer=0;$('#play').textContent='▶';$('#play').setAttribute('aria-label','Відтворити хід симуляції');}
-  function drawGraph(){
-    const ctx=graph.getContext('2d');if(!ctx||!result)return;
-    const rect=graph.getBoundingClientRect(),w=Math.max(1,rect.width),h=Math.max(1,rect.height),dpi=Math.min(devicePixelRatio||1,2);
-    graph.width=Math.round(w*dpi);graph.height=Math.round(h*dpi);ctx.setTransform(dpi,0,0,dpi,0,0);
-    const left=32,right=12,top=13,bottom=23,plotW=Math.max(1,w-left-right),plotH=Math.max(1,h-top-bottom);
-    graphBounds={left,plotW};
-    const maxQ=Math.max(result.peak,baseline?.data.peak||0,4);
-    const perLine=Math.ceil(maxQ/4),limit=perLine*4;
-    const x=t=>left+plotW*t/60,y=n=>top+plotH*(1-n/limit);
-    ctx.font='10px monospace';ctx.fillStyle='#535b60';ctx.textAlign='right';ctx.textBaseline='middle';
-    for(let i=0;i<=4;i++){const n=perLine*i;ctx.strokeStyle='#e0e3e4';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(left,y(n));ctx.lineTo(w-right,y(n));ctx.stroke();ctx.fillText(String(n),left-6,y(n));}
-    ctx.textAlign='center';ctx.textBaseline='bottom';
-    for(const t of [0,15,30,45,60]){ctx.fillText(String(t)+'с',x(t),h);}
-    function trace(data,col,fill,dash){
-      ctx.beginPath();data.series.forEach((d,i)=>{if(!i)ctx.moveTo(x(i),y(d.queue));else ctx.lineTo(x(i),y(d.queue));});
-      if(fill){ctx.lineTo(x(60),y(0));ctx.lineTo(x(0),y(0));ctx.closePath();ctx.fillStyle=fill;ctx.fill();return;}
-      ctx.strokeStyle=col;ctx.lineWidth=dash?1.8:2.6;ctx.setLineDash(dash?[5,4]:[]);ctx.stroke();ctx.setLineDash([]);
+  const el = id => document.getElementById(id);
+  const all = selector => Array.from(document.querySelectorAll(selector));
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+  const params = new URLSearchParams(location.search);
+  const fmt = new Intl.NumberFormat('uk-UA', { maximumFractionDigits: 2 });
+  const seconds = ms => fmt.format(ms / 1000) + ' с';
+  const clamp = (number, min, max) => Math.max(min, Math.min(max, number));
+  const notes = {
+    steady: 'Однакова кількість запитів щосекунди.',
+    burst: 'Від 20-ї до 35-ї секунди потік зростає утричі.',
+    waves: 'Кожні 20 секунд — п’ятисекундний сплеск.'
+  };
+  let profile = Object.hasOwn(notes, params.get('profile')) ? params.get('profile') : 'burst';
+  let comparing = params.get('compare') === '1';
+  let a, b, time = 0, frame = 0, bounds, displayedSecond = -1;
+  const graph = el('graph');
+  const ctx = graph.getContext('2d');
+  const bankLeds = {a: [], b: []};
+  for (const key of ['a','b']) {
+    for (let i=0; i<8; i++) bankLeds[key].push(el('lanes-'+key).appendChild(document.createElement('i')));
+  }
+  for (const [id, key] of [['nodes','nodes'],['nodes-b','b'],['rate','rate'],['time','t']]) {
+    const input = el(id);
+    const value = Number(params.get(key));
+    if (params.has(key) && Number.isInteger(value) && value >= +input.min && value <= +input.max) input.value=String(value);
+  }
+  time = Number(el('time').value);
+  const config = id => ({ nodes: +el(id).value, rate: +el('rate').value, profile });
+  function pause() {
+    if (frame) cancelAnimationFrame(frame);
+    frame=0;
+    el('play').classList.remove('playing');
+    el('play').setAttribute('aria-label', time >= 60 ? 'Повторити хід досліду' : 'Відтворити хід досліду');
+    el('instrument').classList.remove('running');
+  }
+  function draw() {
+    if (!ctx || !a) return;
+    const rect=graph.getBoundingClientRect(), w=rect.width, h=rect.height;
+    if (w<1 || h<1) return;
+    const dpr=Math.min(devicePixelRatio||1,2);
+    if (graph.width!==Math.round(w*dpr)||graph.height!==Math.round(h*dpr)) {
+      graph.width=Math.round(w*dpr); graph.height=Math.round(h*dpr);
     }
-    const gradient=ctx.createLinearGradient(0,top,0,top+plotH);gradient.addColorStop(0,'rgba(225,63,51,.25)');gradient.addColorStop(1,'rgba(225,63,51,.015)');
-    trace(result,null,gradient,false);if(baseline)trace(baseline.data,'#424b54',null,true);trace(result,'#c33730',null,false);
-    const t=Number(timeInput.value),point=result.series[t];ctx.strokeStyle='#687078';ctx.setLineDash([2,3]);ctx.beginPath();ctx.moveTo(x(t),top);ctx.lineTo(x(t),y(0));ctx.stroke();ctx.setLineDash([]);
-    ctx.beginPath();ctx.arc(x(t),y(point.queue),4.6,0,2*Math.PI);ctx.fillStyle='#be322e';ctx.fill();ctx.strokeStyle='white';ctx.lineWidth=1.5;ctx.stroke();
+    ctx.setTransform(dpr,0,0,dpr,0,0); ctx.clearRect(0,0,w,h);
+    const pad={l:32,r:10,t:12,b:23}, dx=w-pad.l-pad.r, dy=h-pad.t-pad.b;
+    bounds={left:pad.l,width:dx};
+    const limit=Math.max(4,Math.ceil(Math.max(a.peak,comparing?b.peak:0)/4)*4);
+    const x=t=>pad.l+dx*t/60, y=n=>pad.t+dy*(1-n/limit);
+    ctx.fillStyle='#ff6b4c10';
+    const bands=profile==='burst'?[[20,35]]:profile==='waves'?[[0,5],[20,25],[40,45]]:[];
+    for(const [start,end] of bands) ctx.fillRect(x(start),pad.t,x(end)-x(start),dy);
+    ctx.font='10px ui-monospace, monospace';ctx.textAlign='right';ctx.textBaseline='middle';ctx.lineWidth=1;
+    for(let i=0;i<=4;i++) {
+      const n=limit*i/4;
+      ctx.strokeStyle='#ffffff19'; ctx.beginPath();ctx.moveTo(pad.l,y(n));ctx.lineTo(x(60),y(n));ctx.stroke();
+      ctx.fillStyle='#b2bdba';ctx.fillText(n,pad.l-7,y(n));
+    }
+    ctx.textAlign='center';ctx.textBaseline='bottom';
+    for(const t of [0,15,30,45,60]) ctx.fillText(t+'с',x(t),h);
+    function trace(run,color,dashes) {
+      ctx.lineJoin='round';ctx.lineWidth=2.3;ctx.strokeStyle=color;ctx.setLineDash(dashes);
+      ctx.beginPath();ctx.moveTo(x(0),y(0));
+      let previous=0;
+      for(const point of run.trace) {
+        const px=x(point.ms/1000);
+        ctx.lineTo(px,y(previous));ctx.lineTo(px,y(point.queue));previous=point.queue;
+      }
+      ctx.stroke();ctx.setLineDash([]);
+    }
+    trace(a,comparing?'#aab7b5':'#c7e1dc',comparing?[5,4]:[]);
+    if (comparing) trace(b,'#ff795c',[]);
+    ctx.strokeStyle='#f4eee577';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(x(time),pad.t);ctx.lineTo(x(time),y(0));ctx.stroke();
+    for(const [run,color] of (comparing?[[a,'#d9e4e2'],[b,'#ff795c']]:[[a,'#d9e4e2']])) {
+      let lo=0,hi=run.trace.length-1;
+      while(lo<hi){const mid=Math.ceil((lo+hi)/2);if(run.trace[mid].ms<=time*1000)lo=mid;else hi=mid-1;}
+      const n=run.trace[lo].queue;
+      ctx.beginPath();ctx.arc(x(time),y(n),4.1,0,2*Math.PI);ctx.fillStyle=color;ctx.fill();ctx.strokeStyle='#1b2222';ctx.stroke();
+    }
   }
-  function updateTime(){const t=Number(timeInput.value),s=result.series[t];$('#tt').textContent=t+' с';$('#instant').textContent='У черзі: '+s.queue+'   ·   Зайняті вузли: '+s.busy+'/'+nodeInput.value+'   ·   Готово: '+s.done;drawGraph();}
-  function compare(){const el=$('#comparison');el.hidden=!baseline;if(!baseline)return;
-    const prev=baseline.data.p95,current=result.p95;const message=prev===current?'P95 без змін':current<prev?'P95 зменшився':'P95 збільшився';
-    $('#compare-title').textContent=message+'  ·  '+sec(prev)+' → '+sec(current);
-    $('#compare-detail').textContent='A: '+baseline.config.nodes+' вузл. (пунктир)  /  B: '+nodeInput.value+' вузл. (червона лінія). Однаковий потік: '+result.jobs+' запитів.';
+  function updateTime() {
+    const t=Math.floor(time);
+    if(t===displayedSecond) { draw(); return; }
+    displayedSecond=t;
+    el('time').value=t; el('tt').textContent=t+' с'; el('clock').textContent=t===60?'01:00':'00:'+String(t).padStart(2,'0');
+    for(const [key,run,id] of [['a',a,'nodes'],['b',b,'nodes-b']]) {
+      const state=run.series[t], nodes=+el(id).value;
+      bankLeds[key].forEach((led,i)=>{led.hidden=i>=nodes;led.classList.toggle('busy',Boolean(state.mask & (1<<i)));});
+      el('lanes-'+key).setAttribute('aria-label','Зайнято '+state.busy+' з '+nodes+' вузлів');
+      el('queue-'+key).textContent='У черзі: '+state.queue;
+    }
+    draw();
   }
-  function recalc(){stop();const config=settings();
-    if(baseline&&(baseline.config.rate!==config.rate||baseline.config.profile!==config.profile)){baseline=null;$('#share-status').textContent='Потік змінився. Зафіксуйте новий варіант A для коректного порівняння.';}else $('#share-status').textContent='';
-    result=TaktModel.simulate(config);$('#nn').textContent=config.nodes;$('#rr').textContent=config.rate+' /с';
-    $('#profile-note').textContent=profileNotes[profile];for(const p of all('[data-profile]'))p.setAttribute('aria-pressed',String(p.dataset.profile===profile));
-    $('#p95').textContent=sec(result.p95);$('#peak').textContent=String(result.peak);$('#util').textContent=Math.round(result.util)+'%';compare();updateTime();
+  function playback() {
+    pause();if(time>=60)time=0;
+    const start=performance.now(),from=time;
+    el('play').classList.add('playing');el('instrument').classList.add('running');el('play').setAttribute('aria-label','Пауза досліду');
+    const tick=now=>{
+      time=Math.min(60,from+(now-start)*.008);
+      updateTime();
+      if(time<60) frame=requestAnimationFrame(tick); else pause();
+    };
+    frame=requestAnimationFrame(tick);
   }
-  nodeInput.addEventListener('input',recalc);rateInput.addEventListener('input',recalc);
-  for(const p of all('[data-profile]'))p.addEventListener('click',()=>{profile=p.dataset.profile;recalc();});
-  $('#pin').addEventListener('click',()=>{baseline={config:settings(),data:result};compare();drawGraph();$('#share-status').textContent='Варіант A зафіксовано. Змініть кількість вузлів.';});
-  $('#unpin').addEventListener('click',()=>{baseline=null;$('#share-status').textContent='';compare();drawGraph();$('#pin').focus();});
-  timeInput.addEventListener('input',()=>{stop();updateTime();});
-  graph.addEventListener('pointerdown',e=>{if(!graphBounds)return;stop();const pos=e.clientX-graph.getBoundingClientRect().x;timeInput.value=String(Math.max(0,Math.min(60,Math.round((pos-graphBounds.left)*60/graphBounds.plotW))));updateTime();});
-  $('#play').addEventListener('click',()=>{
-    if(timer){stop();return;}if(Number(timeInput.value)>=60)timeInput.value='0';
-    $('#play').textContent='Ⅱ';$('#play').setAttribute('aria-label','Пауза симуляції');updateTime();
-    timer=setInterval(()=>{timeInput.value=String(Number(timeInput.value)+1);updateTime();if(Number(timeInput.value)===60)stop();},155);
+  function refresh() {
+    displayedSecond=-1;
+    a=TaktModel.simulate(config('nodes'));b=TaktModel.simulate(config('nodes-b'));
+    el('nn').textContent=el('nodes').value; el('nb').textContent=el('nodes-b').value;el('rr').textContent=el('rate').value+' /с';
+    el('profile-note').textContent=notes[profile];
+    for(const btn of all('[data-profile]')) btn.setAttribute('aria-pressed',String(btn.dataset.profile===profile));
+    for(const btn of all('[data-step]')) {
+      const field=el(btn.dataset.step);
+      btn.disabled=+btn.dataset.delta<0 ? +field.value<=+field.min : +field.value>=+field.max;
+    }
+    el('scope-result').hidden=!comparing;el('comparison').hidden=!comparing;el('legend-b').hidden=!comparing;el('bank-b').hidden=!comparing;
+    el('mode').textContent=comparing?'Порівняння A / B':'Перегляд A';
+    el('legend-a').textContent='A · '+el('nodes').value+' вузл.';el('legend-b-text').textContent='B · '+el('nodes-b').value+' вузл.';
+    el('run-label').textContent=comparing?'Повторити дослід':'Порівняти A і B';
+    if(comparing) {
+      const pct=Math.round(Math.abs(1-b.p95/a.p95)*100);
+      const diff=seconds(Math.abs(a.p95-b.p95));
+      el('result-a').classList.toggle('winner',a.p95<b.p95);
+      el('result-b').classList.toggle('winner',b.p95<a.p95);
+      el('scope-result').textContent='P95  ·  A '+seconds(a.p95)+'   /   B '+seconds(b.p95);
+      el('compare-title').textContent=a.p95===b.p95?'Однаковий час відповіді':(b.p95<a.p95?'B швидше на ':'A швидше на ')+diff;
+      el('compare-detail').textContent=a.p95===b.p95?'Обидва кластери мають однаковий P95 на потоці з '+a.jobs+' запитів.':'P95 у B на '+pct+'% '+(b.p95<a.p95?'нижчий':'вищий')+', ніж у A. Обидва отримали '+a.jobs+' запитів.';
+      for(const [key,run,id] of [['a',a,'nodes'],['b',b,'nodes-b']]) {
+        el('cfg-'+key).textContent=key.toUpperCase()+' / '+el(id).value+' вузл.';
+        el('p95-'+key).textContent=seconds(run.p95);el('peak-'+key).textContent=run.peak;
+      }
+      el('run-status').textContent='Готово · A '+seconds(a.p95)+'  /  B '+seconds(b.p95)+' за P95.';
+    }
+    updateTime();
+  }
+  function launch() {
+    pause();comparing=true;time=reduced.matches?30:0;refresh();
+    if(!reduced.matches) playback();
+    const target=el('instrument');
+    target.focus({preventScroll:true});
+    target.scrollIntoView({block:'center',behavior:reduced.matches?'instant':'smooth'});
+  }
+  el('pin').addEventListener('click',launch);
+  el('launch').addEventListener('click',event=>{if(event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;event.preventDefault();try { history.replaceState(null,'','#lab'); } catch { /* Local previews may have an opaque origin. */ } launch();});
+  el('unpin').addEventListener('click',()=>{
+    pause();comparing=false;time=0;refresh();
+    el('run-status').textContent='Порівняння завершено. Налаштування A і B збережено.';
+    el('pin').focus();
   });
-  document.addEventListener('visibilitychange',()=>{if(document.hidden)stop();});
-  $('#share').addEventListener('click',async()=>{
-    const url=new URL('https://dinzhos92-jpg.github.io/takt-compute-lab/');const c=settings();
-    for(const [k,v] of Object.entries({...c,t:timeInput.value}))url.searchParams.set(k,String(v));url.hash='lab';
-    const msg=$('#share-status');
-    try{await navigator.clipboard.writeText(url.href);msg.textContent='Посилання на цей сценарій скопійовано.';}
-    catch{const input=document.createElement('input');input.value=url.href;input.readOnly=true;input.setAttribute('aria-label','Посилання на сценарій');msg.replaceChildren('Скопіюйте посилання:',input);input.select();}
+  for(const btn of all('[data-profile]')) btn.addEventListener('click',()=>{profile=btn.dataset.profile;refresh();});
+  for(const id of ['rate','nodes','nodes-b']) el(id).addEventListener('input',refresh);
+  for(const btn of all('[data-step]')) btn.addEventListener('click',()=>{
+    const field=el(btn.dataset.step);field.value=clamp(+field.value + Number(btn.dataset.delta),+field.min,+field.max);refresh();
   });
-  $('#export').addEventListener('click',()=>{
-    const c=settings();const rows=['profile,nodes,requests_per_second,second,waiting,busy,completed'];
-    for(const s of result.series)rows.push([c.profile,c.nodes,c.rate,s.second,s.queue,s.busy,s.done].join(','));
+  el('time').addEventListener('input',()=>{pause();time=+el('time').value;updateTime();});
+  graph.addEventListener('pointerdown',event=>{
+    if(!bounds)return;
+    pause();time=clamp(Math.round(60*(event.clientX-graph.getBoundingClientRect().left-bounds.left)/bounds.width),0,60);updateTime();
+  });
+  el('play').addEventListener('click',()=>frame?pause():playback());
+  document.addEventListener('visibilitychange',()=>{if(document.hidden)pause();});
+  reduced.addEventListener('change',()=>{if(reduced.matches)pause();});
+  el('share').addEventListener('click',async()=>{
+    const url=new URL('https://dinzhos92-jpg.github.io/takt-compute-lab/');
+    url.search=new URLSearchParams({...config('nodes'),b:el('nodes-b').value,compare:comparing?'1':'0',t:Math.floor(time)});url.hash='lab';
+    const status=el('share-status');try {await navigator.clipboard.writeText(url.href);status.textContent='Посилання на сценарій скопійовано.';el('share').textContent='Скопійовано ✓';}
+    catch {const input=document.createElement('input');input.value=url.href;input.readOnly=true;input.setAttribute('aria-label','Посилання на сценарій');status.replaceChildren('Посилання на сценарій ',input);input.focus();input.select();}
+  });
+  el('export').addEventListener('click',()=>{
+    const rows=['variant,profile,nodes,requests_per_second,second,waiting,busy,completed'];
+    for(const [key,run,id] of (comparing?[['A',a,'nodes'],['B',b,'nodes-b']]:[['A',a,'nodes']])) {
+      for(const s of run.series) rows.push([key,profile,el(id).value,el('rate').value,s.second,s.queue,s.busy,s.done].join(','));
+    }
     const url=URL.createObjectURL(new Blob([rows.join('\r\n')],{type:'text/csv;charset=utf-8'}));
-    const link=document.createElement('a');link.href=url;link.download='TAKT-'+c.profile+'-'+c.nodes+'-nodes.csv';document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),10000);$('#share-status').textContent='CSV підготовлено. 61 вимір від 0 до 60 секунд.';
+    const link=document.createElement('a');link.href=url;link.download='TAKT-'+profile+(comparing?'-AB':'-A')+'.csv';document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),10000);
+    el('share-status').textContent='CSV підготовлено · '+(rows.length-1)+' рядків даних.';el('export').textContent='CSV готовий ✓';
   });
-  const film=$('#film-dialog'),movie=$('#movie'),method=$('#method-dialog');
-  $('#film').addEventListener('click',()=>{film.showModal();movie.play().catch(()=>{});});
+  for (const id of ['nodes','nodes-b','rate','time']) el(id).addEventListener('input',resetFeedback);
+  function resetFeedback(){el('share').textContent='Скопіювати сценарій';el('export').textContent='Завантажити CSV ↓';el('share-status').replaceChildren();}
+  for (const btn of all('[data-step],[data-profile],#pin,#unpin')) btn.addEventListener('click',resetFeedback);
+  const film=el('film-dialog'),movie=el('movie'),method=el('method-dialog');
+  const chapters = all('[data-chapter]');
+  let pendingChapter=null;
+  function paintFilm(t, ended=false) {
+    const active=chapters.filter(btn=>Number(btn.dataset.chapter)<=t).at(-1);
+    for(const button of chapters) {
+      if(button===active)button.setAttribute('aria-current','step');else button.removeAttribute('aria-current');
+    }
+    el('film-next').hidden=!ended;
+    el('film-time').textContent='0:'+String(Math.floor(t)).padStart(2,'0')+' / 0:12';
+  }
+  function seekFilm(t) {
+    pendingChapter=t;paintFilm(t);
+    if(movie.readyState>=1){movie.currentTime=t;pendingChapter=null;}
+  }
+  movie.addEventListener('loadedmetadata',()=>{
+    if(film.open && pendingChapter!==null){movie.currentTime=pendingChapter;pendingChapter=null;}
+  });
+  function updateFilm() {paintFilm(pendingChapter ?? movie.currentTime ?? 0,movie.ended);}
+  function playFilm() {
+    movie.play().catch(()=>{ if(film.open) el('film-error').textContent='Натисніть відтворення у плеєрі.'; });
+  }
+  el('film').addEventListener('click',()=>{
+    film.showModal();el('film-error').textContent='';seekFilm(0);playFilm();
+  });
+  movie.addEventListener('timeupdate',updateFilm);
+  movie.addEventListener('seeking',updateFilm);
+  movie.addEventListener('seeked',updateFilm);
+  movie.addEventListener('ended',updateFilm);
+  el('inspect-assembled').addEventListener('click',()=>{
+    film.close(); document.dispatchEvent(new Event('takt:inspect'));
+    const viewer=el('model');viewer.focus({preventScroll:true});
+    viewer.scrollIntoView({block:'center',behavior:reduced.matches?'instant':'smooth'});
+  });
+  for(const button of chapters) button.addEventListener('click',()=>{seekFilm(Number(button.dataset.chapter));playFilm();});
+  movie.addEventListener('error',()=>{el('film-error').classList.remove('sr');el('film-error').textContent='Відео не вдалося завантажити. Закрийте плеєр і відкрийте його повторно.';});
   film.addEventListener('close',()=>movie.pause());
   for(const btn of all('[data-method]'))btn.addEventListener('click',()=>method.showModal());
-  for(const d of all('dialog')){d.querySelector('.close').addEventListener('click',()=>d.close());d.addEventListener('click',e=>{if(e.target!==d)return;const r=d.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)d.close();});}
-  new ResizeObserver(drawGraph).observe(graph);recalc();
+  for(const dialog of all('dialog')) {
+    dialog.querySelector('.close').addEventListener('click',()=>dialog.close());
+    dialog.addEventListener('click',e=>{if(e.target!==dialog)return;const r=dialog.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)dialog.close();});
+  }
+  new ResizeObserver(draw).observe(graph);refresh();
 })();

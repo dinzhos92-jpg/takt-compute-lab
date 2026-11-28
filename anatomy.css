@@ -1,0 +1,15 @@
+/* The callout follows the selected 3-D part as the view turns. */
+.assembly-viewport {position:relative; isolation:isolate; background:radial-gradient(ellipse at 50% 42%,#414a4c44 0,transparent 70%); overflow:hidden}
+.model-stage .assembly-viewport canvas {position:relative; z-index:1; height:clamp(340px,33vw,510px); width:100%; display:block}
+.assembly-viewport::before {content:"";position:absolute; bottom:6%;left:22%;width:56%;height:10%;border-radius:50%;background:radial-gradient(ellipse,#0e1418a6,transparent 68%);pointer-events:none}
+.part-label,.part-point,.part-leader {position:absolute;z-index:2;left:0;top:0;pointer-events:none}
+.part-label {max-width:56%;padding:6px 9px;border:1px solid #74807b;border-radius:3px;color:#eff2e6;background:#222929ef;font:500 10px/1.1 var(--mono);letter-spacing:.015em;white-space:nowrap}
+.part-point {width:8px;height:8px;border:1.5px solid #261b17;border-radius:50%;background:#ff956f;box-shadow:0 0 0 1px #ffb395}
+.part-leader {height:1px;background:#c4cbc2b5;transform-origin:0 50%}
+.viewer-experiment {display:inline-flex;min-height:44px;align-items:center;gap:12px;font-size:14px;font-weight:600;color:#f2c3ac;border-bottom:1px solid #966d5b}
+.viewer-experiment:hover {color:white;border-color:#e6e8df}.stage-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.stage-tools .assembly-toggle {background:#e7d9c7;color:#292b29;border-color:#a8a08e;min-width:100px}
+.stage-tools .assembly-toggle:hover {background:#f6e8d5;color:#202725}
+.stage-tools #orbit[aria-pressed="true"]{border-color:#c1d2bd;background:#414c45;color:#eef6e7}
+.model-caption #assembly-state{color:#d4d5c9}.stage-tools label{margin-left:auto}
+@media(max-width:740px){.model-stage .assembly-viewport canvas{height:clamp(290px,80vw,400px)}.stage-tools{flex-wrap:wrap;gap:6px}.stage-tools label{flex:1 1 125px;justify-content:flex-end}.stage-tools input{min-width:48px}.anatomy .viewer-experiment{margin-bottom:6px}}
